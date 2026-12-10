@@ -1,0 +1,11 @@
+output/
+snapshots/
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+*.local.json
+narrative.json
+collect.json
+.DS_Store
+Thumbs.db

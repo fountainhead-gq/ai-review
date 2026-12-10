@@ -1,0 +1,31 @@
+{
+  "tracks": {
+    "work": {
+      "label": "Work / Engineering",
+      "path_patterns": ["work/", "enterprise/", "company/"]
+    },
+    "personal": {
+      "label": "Personal / Creative",
+      "path_patterns": ["personal/", "side-projects/", "hobby/"]
+    }
+  },
+  "automation_prompt_prefixes": [
+    "Daily digest:",
+    "Scheduled report:",
+    "Weekly roundup:"
+  ],
+  "privacy": {
+    "blocked_terms": [
+      "InternalCorp",
+      "ConfidentialProject",
+      "PayrollTable"
+    ],
+    "blocked_path_patterns": [
+      "internal/",
+      "work/"
+    ]
+  },
+  "extra_git_emails": [],
+  "extra_git_dirs": [],
+  "snapshot_dir": "~/.config/ai-review/snapshots"
+}
