@@ -27,37 +27,20 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from collect_extras import collect_codex_rollouts, collect_workbuddy
+from health import build_collaboration_health, read_capability_bench_status
+from privacy import SECRET_PATTERNS, apply_privacy, scrub_blocked_terms, scrub_secrets
 
 UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I
 )
 SLASH_CMD_RE = re.compile(r"^(/[a-zA-Z][a-zA-Z0-9_-]{0,40})(?:\s|$)")
-
-SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"sk-ant-[A-Za-z0-9_-]{16,}"), "<REDACTED:anthropic-key>"),
-    (re.compile(r"sk-[A-Za-z0-9_-]{20,}"), "<REDACTED:openai-key>"),
-    (re.compile(r"gh[oprs]_[A-Za-z0-9]{20,}"), "<REDACTED:github-token>"),
-    (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), "<REDACTED:github-pat>"),
-    (re.compile(r"AKIA[0-9A-Z]{16}"), "<REDACTED:aws-key>"),
-    (re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"), "<REDACTED:slack-token>"),
-    (
-        re.compile(r"https://open\.feishu\.cn/open-apis/bot/v2/hook/[A-Za-z0-9-]+"),
-        "<REDACTED:feishu-webhook>",
-    ),
-    (re.compile(r"Bearer\s+[A-Za-z0-9._\-]{20,}"), "Bearer <REDACTED:token>"),
-    (
-        re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
-        "<REDACTED:jwt>",
-    ),
-    (re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b"), "<REDACTED:email>"),
-    (
-        re.compile(
-            r"\b[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]\b"
-        ),
-        "<REDACTED:national-id>",
-    ),
-]
 
 EN_STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "into", "your", "you",
@@ -480,29 +463,6 @@ def extract_keywords(
     return [{"term": w, "count": c} for w, c in items]
 
 
-def scrub_secrets(text: str) -> tuple[str, int]:
-    if not text:
-        return text, 0
-    total = 0
-    out = text
-    for pat, repl in SECRET_PATTERNS:
-        out, n = pat.subn(repl, out)
-        total += n
-    return out, total
-
-
-def scrub_blocked_terms(text: str, blocked_terms: list[str]) -> tuple[str, int]:
-    if not text or not blocked_terms:
-        return text, 0
-    out = text
-    total = 0
-    for term in sorted((t for t in blocked_terms if t), key=len, reverse=True):
-        pat = re.compile(re.escape(term), re.I)
-        out, n = pat.subn("<REDACTED:enterprise-term>", out)
-        total += n
-    return out, total
-
-
 def collect_antigravity(
     home: Path, win: dict[str, Any], cfg: dict[str, Any]
 ) -> dict[str, Any]:
@@ -549,6 +509,8 @@ def collect_antigravity(
                                 if m_act:
                                     ws_paths.append(norm_path(m_act.group(1)))
                         elif tp == "USER_INPUT":
+                            if obj.get("source") not in (None, "USER_EXPLICIT"):
+                                continue
                             cleaned = clean_user_prompt(str(obj.get("content") or ""))
                             user_events.append(
                                 {
@@ -575,8 +537,8 @@ def collect_antigravity(
 
             first_prompt = user_events[0]["text"] if user_events else ""
             first_ts = user_events[0]["ts"] if user_events else (planner_events[0]["ts"] if planner_events else None)
-            if first_prompt and first_ts:
-                sig = first_prompt[:120].strip()
+            if first_prompt and first_ts and len(user_events) == 1:
+                sig = re.sub(r"\d+", "#", first_prompt[:120].strip())
                 prompt_day_times[sig].append(first_ts)
             raw_sessions.append(
                 {
@@ -633,11 +595,12 @@ def collect_antigravity(
                     }
                 )
 
-    # Detect recurring scheduled automation signatures across >=2 distinct days
+    # Detect recurring single-turn scheduled sidecars OR same-day workflow subagent fan-outs
+    # (digit-normalized signature >=24 chars repeating >=3 times, or >=2 distinct days with >=3 runs)
     auto_sigs: set[str] = set()
     for sig, times in prompt_day_times.items():
         distinct_days = {t.date() for t in times}
-        if len(distinct_days) >= 2:
+        if len(times) >= 3 and (len(distinct_days) >= 2 or len(sig) >= 24):
             auto_sigs.add(sig)
 
     human_sessions = 0
@@ -646,12 +609,14 @@ def collect_antigravity(
     auto_prompts = 0
     human_turns = 0
     auto_turns = 0
+    auto_spent_tokens = 0
+    auto_cache_tokens = 0
     active_days_human: set[str] = set()
     active_days_all: set[str] = set()
     hour_human = [0] * 24
     hour_auto = [0] * 24
     daily: dict[str, dict[str, int]] = collections.defaultdict(
-        lambda: {"sessions": 0, "prompts": 0, "spent": 0, "cache_read": 0}
+        lambda: {"sessions": 0, "prompts": 0, "spent": 0, "cache_read": 0, "automation_spent": 0}
     )
     models: dict[str, dict[str, int]] = collections.defaultdict(
         lambda: {"turns": 0, "input": 0, "output": 0, "cache_read": 0, "spent": 0}
@@ -659,14 +624,18 @@ def collect_antigravity(
     projects: dict[str, dict[str, Any]] = collections.defaultdict(
         lambda: {"sessions": 0, "turns": 0, "spent": 0, "cache_read": 0, "titles": []}
     )
+    heavy_sessions: list[dict[str, Any]] = []
     corpus: list[str] = []
     artifact_types: collections.Counter[str] = collections.Counter()
 
     for sess in raw_sessions:
+        if sess["source_type"] == "transcript" and not sess["user_events"]:
+            continue
         fp = sess["first_prompt"]
         fp_low = fp.lower()
+        fp_sig = re.sub(r"\d+", "#", fp[:120].strip())
         is_auto = any(fp_low.startswith(px) or px in fp_low[:120] for px in prefixes)
-        if not is_auto and fp[:120].strip() in auto_sigs:
+        if not is_auto and len(sess["user_events"]) == 1 and fp_sig in auto_sigs:
             is_auto = True
 
         win_user = [e for e in sess["user_events"] if in_window(e["ts"], win)]
@@ -700,10 +669,10 @@ def collect_antigravity(
             if e["ts"]:
                 ds = e["ts"].date().isoformat()
                 active_days_all.add(ds)
-                daily[ds]["prompts"] += 1
                 if is_auto:
                     hour_auto[e["ts"].hour] += 1
                 else:
+                    daily[ds]["prompts"] += 1
                     active_days_human.add(ds)
                     hour_human[e["ts"].hour] += 1
             if e["text"] and not is_auto:
@@ -716,27 +685,34 @@ def collect_antigravity(
             cr = p["cache_read_tokens"]
             sess_spent += sp
             sess_cache += cr
-            m = models[p["model"]]
-            m["turns"] += 1
-            m["input"] += p["input_tokens"]
-            m["output"] += p["output_tokens"]
-            m["cache_read"] += cr
-            m["spent"] += sp
-            if p["ts"]:
-                ds = p["ts"].date().isoformat()
-                active_days_all.add(ds)
-                if not is_auto:
+            if is_auto:
+                auto_spent_tokens += sp
+                auto_cache_tokens += cr
+                if p["ts"]:
+                    ds = p["ts"].date().isoformat()
+                    active_days_all.add(ds)
+                    daily[ds]["automation_spent"] += sp
+            else:
+                m = models[p["model"]]
+                m["turns"] += 1
+                m["input"] += p["input_tokens"]
+                m["output"] += p["output_tokens"]
+                m["cache_read"] += cr
+                m["spent"] += sp
+                if p["ts"]:
+                    ds = p["ts"].date().isoformat()
+                    active_days_all.add(ds)
                     active_days_human.add(ds)
-                daily[ds]["spent"] += sp
-                daily[ds]["cache_read"] += cr
+                    daily[ds]["spent"] += sp
+                    daily[ds]["cache_read"] += cr
 
-        # Session day count on first active timestamp
+        # Session day count on first active timestamp (human sessions only in daily chart)
         first_active = (
             win_user[0]["ts"]
             if win_user
             else (win_plan[0]["ts"] if win_plan else win_art[0]["ts"])
         )
-        if first_active:
+        if first_active and not is_auto:
             daily[first_active.date().isoformat()]["sessions"] += 1
 
         if not is_auto:
@@ -748,6 +724,10 @@ def collect_antigravity(
             proj["cache_read"] += sess_cache
             if fp:
                 proj["titles"].append(fp[:120])
+            if len(win_plan) >= 25:
+                heavy_sessions.append(
+                    {"tool": "Antigravity", "cwd": sess["cwd"], "turns": len(win_plan), "spent": sess_spent}
+                )
 
     total_spent = sum(m["spent"] for m in models.values())
     total_cache = sum(m["cache_read"] for m in models.values())
@@ -764,6 +744,8 @@ def collect_antigravity(
         "automation_turns": auto_turns,
         "spent_tokens": total_spent,
         "cache_read_tokens": total_cache,
+        "automation_spent_tokens": auto_spent_tokens,
+        "automation_cache_read_tokens": auto_cache_tokens,
         "verified_tokens": True,
         "models": dict(models),
         "projects": dict(projects),
@@ -773,6 +755,7 @@ def collect_antigravity(
         "hour_human": hour_human,
         "hour_auto": hour_auto,
         "artifact_types": dict(artifact_types),
+        "heavy_sessions": heavy_sessions,
         "corpus": corpus,
     }
 
@@ -1095,8 +1078,11 @@ def collect_codex(home: Path, win: dict[str, Any]) -> dict[str, Any]:
     active_days: set[str] = set()
     corpus: list[str] = []
 
+    seen_thread_ids: set[str] = set()
     for row in rows:
         rec = dict(zip(sel_cols, row))
+        if rec.get("id"):
+            seen_thread_ids.add(str(rec["id"]))
         ts = parse_iso_local(rec.get("created_at"))
         if not in_window(ts, win):
             continue
@@ -1130,6 +1116,25 @@ def collect_codex(home: Path, win: dict[str, Any]) -> dict[str, Any]:
             daily[ds]["spent"] += tok
             hour_human[ts.hour] += 1
 
+    # Supplement with newer ~/.codex/sessions/**/*.jsonl rollouts not yet in state_5.sqlite
+    rollouts = collect_codex_rollouts(home, win, parse_iso_local, in_window, norm_path, seen_thread_ids)
+    threads += rollouts["threads"]
+    total_tokens += rollouts["spent"]
+    for mn, mv in rollouts["models"].items():
+        models[mn]["threads"] += mv["threads"]
+        models[mn]["spent"] += mv["spent"]
+    for p, pv in rollouts["projects"].items():
+        projects[p]["threads"] += pv["threads"]
+        projects[p]["spent"] += pv["spent"]
+        projects[p]["titles"].extend(pv["titles"])
+    for ds, dv in rollouts["daily"].items():
+        daily[ds]["sessions"] += dv["sessions"]
+        daily[ds]["spent"] += dv["spent"]
+    active_days.update(rollouts["active_days"])
+    for h in range(24):
+        hour_human[h] += rollouts["hour_human"][h]
+    corpus.extend(rollouts["corpus"])
+
     return {
         "installed": True,
         "threads": threads,
@@ -1157,11 +1162,25 @@ def collect_opencode(home: Path, win: dict[str, Any]) -> dict[str, Any]:
 
     try:
         cur = con.cursor()
-        s_rows = cur.execute(
-            "SELECT id, directory, title, time_created, time_updated, model, summary_additions, summary_deletions FROM session"
-        ).fetchall()
+        s_cols = {r[1] for r in cur.execute("PRAGMA table_info(session)").fetchall()}
+        has_parent = "parent_id" in s_cols
+        if has_parent:
+            s_rows = cur.execute(
+                "SELECT id, parent_id, directory, title, time_created, time_updated, model, summary_additions, summary_deletions FROM session"
+            ).fetchall()
+        else:
+            s_rows = [
+                (r[0], None, *r[1:])
+                for r in cur.execute(
+                    "SELECT id, directory, title, time_created, time_updated, model, summary_additions, summary_deletions FROM session"
+                ).fetchall()
+            ]
         sess_map: dict[str, dict[str, Any]] = {}
-        for sid, directory, title, t_cr, t_up, model_json, add_l, del_l in s_rows:
+        subagent_sids: set[str] = set()
+        for sid, parent_id, directory, title, t_cr, t_up, model_json, add_l, del_l in s_rows:
+            if parent_id:
+                subagent_sids.add(sid)
+                continue
             mname = "opencode-unknown"
             if model_json:
                 try:
@@ -1206,6 +1225,8 @@ def collect_opencode(home: Path, win: dict[str, Any]) -> dict[str, Any]:
     turns = 0
 
     for sid, t_cr, data_str in p_rows:
+        if sid in subagent_sids:
+            continue
         ts = parse_iso_local(t_cr)
         if not in_window(ts, win):
             continue
@@ -1696,6 +1717,7 @@ def run_collection(
     cl = collect_claude(home, win)
     cx = collect_codex(home, win)
     oc = collect_opencode(home, win)
+    wb = collect_workbuddy(home, win, parse_iso_local, in_window)
     cu = collect_vscode_ide(home, win, "Cursor")
     tr = collect_vscode_ide(home, win, "Trae")
 
@@ -1859,6 +1881,7 @@ def run_collection(
     active_days_set.update(cl.get("active_days") or [])
     active_days_set.update(cx.get("active_days") or [])
     active_days_set.update(oc.get("active_days") or [])
+    active_days_set.update(wb.get("active_days") or [])
     active_days_sorted = sorted(active_days_set)
 
     # Longest streak
@@ -1877,20 +1900,21 @@ def run_collection(
     # 24h rhythm (human vs automation)
     hour_human = [0] * 24
     hour_auto = ag.get("hour_auto") or [0] * 24
-    for src in (ag, cl, cx, oc):
+    for src in (ag, cl, cx, oc, wb):
         arr = src.get("hour_human") or [0] * 24
         for h in range(24):
             hour_human[h] += arr[h]
 
-    # Daily series
+    # Daily series (human interactive spent isolated from scheduled automation spent)
     daily_merged: dict[str, dict[str, int]] = collections.defaultdict(
-        lambda: {"sessions": 0, "spent": 0, "cache_read": 0}
+        lambda: {"sessions": 0, "spent": 0, "cache_read": 0, "automation_spent": 0}
     )
-    for src in (ag, cl, cx, oc):
+    for src in (ag, cl, cx, oc, wb):
         for ds, dv in (src.get("daily") or {}).items():
             daily_merged[ds]["sessions"] += int(dv.get("sessions") or 0)
             daily_merged[ds]["spent"] += int(dv.get("spent") or 0)
             daily_merged[ds]["cache_read"] += int(dv.get("cache_read") or 0)
+            daily_merged[ds]["automation_spent"] += int(dv.get("automation_spent") or 0)
     daily_series = [
         {"date": k, **daily_merged[k]} for k in sorted(daily_merged.keys())
     ]
@@ -1919,81 +1943,35 @@ def run_collection(
 
     # Corpus & keywords
     corpus = []
-    for src in (ag, cl, cx, oc, cu):
+    for src in (ag, cl, cx, oc, wb, cu):
         corpus.extend(src.get("corpus") or [])
     blocked_terms = (cfg.get("privacy") or {}).get("blocked_terms") or []
     keywords = extract_keywords(corpus, blocked_terms if track_filter != "work" else [], limit=30)
 
-    # Collaboration health diagnostics (actionable insights)
-    health_findings: list[dict[str, str]] = []
-    heavy_unversioned = [
-        p for p in proj_list
-        if not p["is_git"]
-        and not p["path"].startswith("antigravity://")
-        and (p["turns"] >= 80 or (p["claude_sessions"] + p["antigravity_tasks"] + p["opencode_sessions"]) >= 2)
-    ]
-    if heavy_unversioned:
-        names = ", ".join(p["name"] for p in heavy_unversioned[:3])
-        health_findings.append(
-            {
-                "severity": "warn",
-                "code": "unversioned_heavy_dirs",
-                "title": "Heavy active directories lack Git version control",
-                "detail": f"{len(heavy_unversioned)} active project(s) ({names}) have significant AI iteration without a .git repository or recent commits.",
-            }
-        )
+    # Read-only ai-capability-bench status linkage (optional, zero coupling)
+    bench_status = read_capability_bench_status()
 
-    sa = cl.get("session_arch") or {}
-    if cl.get("sessions", 0) >= 3 and sa.get("plan_first_pct", 0.0) == 0.0 and sa.get("avg_turns_per_prompt", 0.0) >= 8.0:
-        health_findings.append(
-            {
-                "severity": "info",
-                "code": "no_plan_long_chains",
-                "title": "Long execution chains without /plan kickoff",
-                "detail": f"Claude Code averaged {sa.get('avg_turns_per_prompt')} assistant turns/prompt across {cl['sessions']} sessions with 0% /plan starts.",
-            }
-        )
-
-    if len(model_rows) >= 2:
-        levs = [r for r in model_rows if r["spent"] >= 200_000 and r["leverage"] > 0]
-        if len(levs) >= 2:
-            best = max(levs, key=lambda x: x["leverage"])
-            worst = min(levs, key=lambda x: x["leverage"])
-            if best["leverage"] >= worst["leverage"] * 2.5:
-                health_findings.append(
-                    {
-                        "severity": "good",
-                        "code": "cache_leverage_gap",
-                        "title": "Distinct cache leverage across models",
-                        "detail": f"{best['model']} achieved {best['leverage']}x cache reuse vs {worst['model']} at {worst['leverage']}x.",
-                    }
-                )
-
-    if infra["skills_total"] >= 20 and not cl.get("slash_commands"):
-        health_findings.append(
-            {
-                "severity": "info",
-                "code": "dormant_skill_inventory",
-                "detail": f"{infra['skills_total']} skills installed across tools, with 0 explicit slash-skill invocations recorded in Claude Code this window.",
-                "title": "Large skill inventory vs explicit invocation rate",
-            }
-        )
-
-    if ag.get("automation_sessions", 0) > 0:
-        health_findings.append(
-            {
-                "severity": "good",
-                "code": "automation_separation",
-                "title": "Scheduled sidecars separated from interactive work",
-                "detail": f"Isolated {ag['automation_sessions']} scheduled/automated Antigravity runs ({ag['automation_turns']} turns) from {ag['human_sessions']} human interactive sessions.",
-            }
-        )
+    # Cross-client collaboration health diagnostics
+    heavy_sessions: list[dict[str, Any]] = list(ag.get("heavy_sessions") or [])
+    health_findings = build_collaboration_health(
+        proj_list=proj_list,
+        model_rows=model_rows,
+        ag=ag,
+        cl=cl,
+        infra=infra,
+        tracks_summary=tracks_summary,
+        hour_human=hour_human,
+        heavy_sessions=heavy_sessions,
+        comparison=None,
+        bench_status=bench_status,
+    )
 
     total_human_sessions = (
         ag.get("human_sessions", 0)
         + cl.get("sessions", 0)
         + cx.get("threads", 0)
         + oc.get("sessions", 0)
+        + wb.get("sessions", 0)
     )
     active_tools = [
         name
@@ -2002,6 +1980,7 @@ def run_collection(
             ("Claude Code", cl.get("sessions", 0)),
             ("Codex CLI", cx.get("threads", 0)),
             ("OpenCode", oc.get("sessions", 0)),
+            ("WorkBuddy", wb.get("sessions", 0)),
             ("Cursor", cu.get("composers_in_window", 0) or cu.get("active_chat_workspaces", 0)),
             ("Trae", tr.get("active_chat_workspaces", 0)),
         )
@@ -2009,6 +1988,8 @@ def run_collection(
     ]
 
     overall_lev = round(total_cache / total_spent, 1) if total_spent > 0 else 0.0
+    auto_spent = int(ag.get("automation_spent_tokens") or 0)
+    auto_cache = int(ag.get("automation_cache_read_tokens") or 0)
     n_days = len(active_days_sorted)
 
     return {
@@ -2029,6 +2010,9 @@ def run_collection(
             "verified_spent_tokens": total_spent,
             "verified_cache_read_tokens": total_cache,
             "verified_total_through": total_spent + total_cache,
+            "automation_spent_tokens": auto_spent,
+            "automation_cache_read_tokens": auto_cache,
+            "all_verified_spent_tokens": total_spent + auto_spent,
             "cache_leverage": overall_lev,
             "active_tools": active_tools,
             "local_git_commits": git_data["total_commits"],
@@ -2041,10 +2025,11 @@ def run_collection(
             "commits_per_active_day": round(git_data["total_commits"] / n_days, 2) if n_days else 0.0,
         },
         "tools": {
-            "antigravity": {k: v for k, v in ag.items() if k not in ("corpus", "projects", "daily", "models")},
+            "antigravity": {k: v for k, v in ag.items() if k not in ("corpus", "projects", "daily", "models", "heavy_sessions")},
             "claude": {k: v for k, v in cl.items() if k not in ("corpus", "projects", "daily", "models")},
             "codex": {k: v for k, v in cx.items() if k not in ("corpus", "projects", "daily", "models")},
             "opencode": {k: v for k, v in oc.items() if k not in ("corpus", "projects", "daily", "models")},
+            "workbuddy": {k: v for k, v in wb.items() if k not in ("corpus", "projects", "daily", "models")},
             "cursor": {k: v for k, v in cu.items() if k not in ("corpus", "projects")},
             "trae": {k: v for k, v in tr.items() if k not in ("corpus", "projects")},
         },
@@ -2059,97 +2044,12 @@ def run_collection(
         "infrastructure": infra,
         "git": {k: v for k, v in git_data.items() if k != "repos"},
         "github": gh_data,
+        "capability_bench": bench_status,
         "collaboration_health": health_findings,
+        "_health_ctx": {
+            "heavy_sessions": heavy_sessions,
+        },
     }
-
-
-def apply_privacy(
-    data: dict[str, Any], mode: str, cfg: dict[str, Any]
-) -> dict[str, Any]:
-    blocked_terms = (cfg.get("privacy") or {}).get("blocked_terms") or []
-    blocked_pats = [p.lower().replace("\\", "/") for p in ((cfg.get("privacy") or {}).get("blocked_path_patterns") or [])]
-    redaction_counts = {"secrets": 0, "blocked_terms": 0, "projects_anonymized": 0}
-
-    def clean_obj(obj: Any, scrub_enterprise: bool) -> Any:
-        if isinstance(obj, str):
-            s, n1 = scrub_secrets(obj)
-            redaction_counts["secrets"] += n1
-            if scrub_enterprise:
-                s, n2 = scrub_blocked_terms(s, blocked_terms)
-                redaction_counts["blocked_terms"] += n2
-            return s
-        if isinstance(obj, list):
-            return [clean_obj(x, scrub_enterprise) for x in obj]
-        if isinstance(obj, dict):
-            return {k: clean_obj(v, scrub_enterprise) for k, v in obj.items()}
-        return obj
-
-    data["meta"]["mode"] = mode
-    if mode == "internal":
-        data = clean_obj(data, scrub_enterprise=False)
-        data["privacy_report"] = redaction_counts
-        return data
-
-    # Public mode strict anonymization
-    blocked_low = [b.lower() for b in blocked_terms if b]
-    anon_projects = []
-    for idx, p in enumerate(data.get("projects") or []):
-        letter = chr(ord("A") + idx) if idx < 26 else f"P{idx + 1}"
-        label = f"Project {letter}"
-        is_blocked_path = any(bp in p.get("path", "").lower() for bp in blocked_pats)
-        domain = "Enterprise System" if (is_blocked_path or p.get("track") == "work") else p.get("domain")
-        anon_projects.append(
-            {
-                "name": label,
-                "track": p["track"],
-                "domain": domain,
-                "orchestration": p["orchestration"],
-                "tools_used": p["tools_used"],
-                "antigravity_tasks": p["antigravity_tasks"],
-                "claude_sessions": p["claude_sessions"],
-                "codex_threads": p["codex_threads"],
-                "opencode_sessions": p["opencode_sessions"],
-                "cursor_hit": p["cursor_hit"],
-                "trae_hit": p["trae_hit"],
-                "turns": p["turns"],
-                "spent_tokens": p["spent_tokens"],
-                "cache_read_tokens": p["cache_read_tokens"],
-                "git_commits": p["git_commits"],
-                "is_git": p["is_git"],
-                "score": p["score"],
-            }
-        )
-        redaction_counts["projects_anonymized"] += 1
-    data["projects"] = anon_projects
-
-    # Mask private GitHub repos
-    gh = data.get("github") or {}
-    if gh.get("top_repos"):
-        priv_idx = 0
-        for r in gh["top_repos"]:
-            if r.get("is_private"):
-                priv_idx += 1
-                r["name"] = f"Private Repo {priv_idx}"
-
-    # Filter keywords strictly against blocked_terms and username
-    os_user = (os.environ.get("USERNAME") or os.environ.get("USER") or "").lower()
-    filtered_kw = []
-    for kw in data.get("keywords") or []:
-        t_low = kw["term"].lower()
-        if os_user and os_user in t_low:
-            continue
-        if any(b in t_low for b in blocked_low):
-            redaction_counts["blocked_terms"] += 1
-            continue
-        filtered_kw.append(kw)
-    data["keywords"] = filtered_kw
-
-    # Drop internal-only detailed health & config path from public payload
-    data["collaboration_health"] = []
-    data["meta"]["config_loaded"] = None
-    data = clean_obj(data, scrub_enterprise=True)
-    data["privacy_report"] = redaction_counts
-    return data
 
 
 def compute_delta(cur: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
@@ -2160,6 +2060,7 @@ def compute_delta(cur: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
         "human_sessions",
         "verified_spent_tokens",
         "verified_cache_read_tokens",
+        "cache_leverage",
         "local_git_commits",
         "github_calendar_total",
     ]
@@ -2168,7 +2069,7 @@ def compute_delta(cur: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
         cv = co.get(f)
         bv = bo.get(f)
         if isinstance(cv, (int, float)) and isinstance(bv, (int, float)):
-            diff = cv - bv
+            diff = round(cv - bv, 2) if isinstance(cv, float) or isinstance(bv, float) else (cv - bv)
             pct = round(100.0 * diff / bv, 1) if bv else None
             deltas[f] = {"current": cv, "baseline": bv, "delta": diff, "pct": pct}
     return {"baseline_window": base["meta"]["window"], "metrics": deltas}
@@ -2196,6 +2097,21 @@ def main() -> int:
         if pw:
             prev_data = run_collection(pw, cfg, args.track, args.no_github)
             data["comparison"] = compute_delta(data, prev_data)
+            # Re-evaluate health with baseline comparison active (enables cache_leverage_drop probe)
+            hctx = data.get("_health_ctx") or {}
+            data["collaboration_health"] = build_collaboration_health(
+                proj_list=data["projects"],
+                model_rows=data["models"],
+                ag=data["tools"]["antigravity"],
+                cl=data["tools"]["claude"],
+                infra=data["infrastructure"],
+                tracks_summary=data["tracks"],
+                hour_human=data["rhythm_24h"]["human"],
+                heavy_sessions=hctx.get("heavy_sessions") or [],
+                comparison=data["comparison"],
+                bench_status=data.get("capability_bench"),
+            )
+    data.pop("_health_ctx", None)
 
     if args.diff:
         dp = Path(args.diff).expanduser()

@@ -122,10 +122,11 @@ python "$skillDir\scripts\render_html.py" --data output/collect_7d.json --narrat
 
 ## Step 5 — Privacy Gate & Delivery
 
-1. **If `--mode public`**, follow [references/privacy-rules.md](references/privacy-rules.md) and run a final verification scan on both the `.md` and `.html` files ensuring zero hits for:
-   - Any term in `~/.config/ai-review/config.json -> privacy.blocked_terms`
-   - Current OS username or absolute filesystem paths (`D:\`, `C:\`, `/Users/`, `/home/`)
-   - Secret patterns (`sk-`, `ghp_`, `gho_`, `AKIA`, raw emails)
+1. **If `--mode public`**, run the deterministic release privacy gate (`scripts/privacy.py`) on BOTH `.md` and `.html` deliverables (`render_html.py` also enforces this gate automatically and exits non-zero on any violation):
+   ```bash
+   python "$SKILL_DIR/scripts/privacy.py" output/ai-review_..._public.md output/ai-review_..._public.html
+   ```
+   Confirm `passed: true` with zero hits for `blocked_terms`, OS username, absolute paths (`D:\`, `C:\`, `/Users/`, `/home/`), emails, or token prefixes.
 2. Remove temporary `output/collect_*.json` and `output/narrative.json` only if the user prefers clean `output/` (or keep them if useful—mention what was written).
 3. Deliver a concise final summary with:
    - Clickable file links to the `.md` and `.html` deliverables
