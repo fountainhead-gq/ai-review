@@ -17,6 +17,12 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from privacy import audit_public_text
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 if hasattr(sys.stderr, "reconfigure"):
@@ -138,6 +144,33 @@ def build_rhythm_svg(rhythm: dict[str, list[int]], lang: str) -> str:
             parts.append(
                 f'<text x="{cx:.1f}" y="{h - 10}" text-anchor="middle" fill="var(--muted)" font-size="11" font-family="var(--mono)">{hr:02d}</text>'
             )
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def build_tracks_svg(tracks: dict[str, Any], lang: str) -> str:
+    """Compact proportional Work vs Personal dual-track SVG bar."""
+    order = [k for k in ("work", "personal", "other") if k in tracks and (tracks[k].get("spent_tokens", 0) > 0 or tracks[k].get("sessions", 0) > 0)]
+    if len(order) < 1:
+        return ""
+    metric_key = "spent_tokens" if sum(tracks[k].get("spent_tokens", 0) for k in order) > 0 else "sessions"
+    total = max(1, sum(int(tracks[k].get(metric_key) or 0) for k in order))
+    colors = {"work": "var(--accent)", "personal": "var(--pos)", "other": "var(--auto-bar)"}
+    w, h = 880, 44
+    x = 0.0
+    parts = [f'<svg viewBox="0 0 {w} {h}" width="100%" class="chart-svg tracks-svg" role="img" aria-label="Dual-track ratio">']
+    legend_x = 0.0
+    for k in order:
+        val = int(tracks[k].get(metric_key) or 0)
+        pct = 100.0 * val / total
+        seg_w = w * (val / total)
+        if seg_w > 0.5:
+            parts.append(f'<rect x="{x:.1f}" y="2" width="{seg_w:.1f}" height="14" fill="{colors[k]}"/>')
+        x += seg_w
+        lbl = f"{tracks[k].get('label', k)} {pct:.1f}%"
+        parts.append(f'<rect x="{legend_x:.1f}" y="25" width="9" height="9" rx="2" fill="{colors[k]}"/>')
+        parts.append(f'<text x="{legend_x + 14:.1f}" y="33" font-size="11.5" fill="var(--ink-2)">{esc(lbl)}</text>')
+        legend_x += max(175.0, len(lbl) * 9.5 + 36.0)
     parts.append("</svg>")
     return "".join(parts)
 
@@ -350,19 +383,53 @@ def render(data: dict[str, Any], narrative: dict[str, Any], theme: str, lang: st
         f'<span class="kw">{esc(k["term"])}<em>{k["count"]}</em></span>' for k in kws[:24]
     )
 
-    # Infrastructure summary
+    # Capability Bench linkage strip (internal mode only, zero coupling)
+    bench_html = ""
+    cb = data.get("capability_bench") or {}
+    if mode == "internal" and cb.get("available"):
+        weak_str = " · ".join(
+            f"{w['dimension']} {w['name']} ({w['score_pct']})"
+            for w in (cb.get("weakest_dimensions") or [])
+        )
+        days_s = f"距今 {cb['days_since']} 天" if cb.get("days_since") is not None else ""
+        sov_s = f" · 认知主权 {cb['sovereignty_index_pct']}%" if cb.get("sovereignty_index_pct") is not None else ""
+        if is_zh:
+            bench_html = (
+                f'<section class="bench-strip">'
+                f'<div class="bench-left"><span class="badge">能力基准联动</span>'
+                f'<strong class="mono">{esc(cb.get("overall_score_pct"))} / 100</strong>'
+                f'<span class="muted">（{esc(cb.get("window"))} {esc(days_s)}{esc(sov_s)}）</span></div>'
+                f'<div class="bench-right muted">{esc("重点盯防：" + weak_str if weak_str else cb.get("headline_thesis") or "")}</div>'
+                f"</section>"
+            )
+        else:
+            bench_html = (
+                f'<section class="bench-strip">'
+                f'<div class="bench-left"><span class="badge">CAPABILITY BENCH</span>'
+                f'<strong class="mono">{esc(cb.get("overall_score_pct"))} / 100</strong>'
+                f'<span class="muted">({esc(cb.get("window"))})</span></div>'
+                f'<div class="bench-right muted">{esc("Focus: " + weak_str if weak_str else "")}</div>'
+                f"</section>"
+            )
+
+    # Infrastructure summary (supports both internal full lists and public scrubbed aggregate counts)
     infra = data.get("infrastructure") or {}
+    plugins_cnt = infra.get("plugins_count") if "plugins_count" in infra else len(infra.get("antigravity_plugins") or [])
+    sidecars_cnt = infra.get("sidecars_count") if "sidecars_count" in infra else len(infra.get("antigravity_sidecars") or [])
+    hooks_cnt = infra.get("hooks_count") if "hooks_count" in infra else len(infra.get("claude_hooks") or [])
+    cross_cnt = infra.get("cross_tool_skills_count") if "cross_tool_skills_count" in infra else len(infra.get("cross_tool_skills") or [])
     infra_bits = [
         f"Skills: {infra.get('skills_total', 0)}",
-        f"Plugins: {len(infra.get('antigravity_plugins') or [])}",
-        f"Sidecars: {len(infra.get('antigravity_sidecars') or [])}",
+        f"Plugins: {plugins_cnt}",
+        f"Sidecars: {sidecars_cnt}",
         f"Claude Agents: {infra.get('claude_agents_count', 0)}",
-        f"Hooks: {len(infra.get('claude_hooks') or [])}",
-        f"Cross-tool Skills: {len(infra.get('cross_tool_skills') or [])}",
+        f"Hooks: {hooks_cnt}",
+        f"Cross-tool Skills: {cross_cnt}",
     ]
 
     daily_svg = build_daily_svg(data.get("daily_series") or [], lang)
     rhythm_svg = build_rhythm_svg(data.get("rhythm_24h") or {}, lang)
+    tracks_svg = build_tracks_svg(tracks, lang)
 
     theme_vars = (
         """
@@ -370,13 +437,13 @@ def render(data: dict[str, Any], narrative: dict[str, Any], theme: str, lang: st
         --surface: #111827;
         --border: #1E293B;
         --ink: #F1F5F9;
-        --ink-2: #94A3B8;
-        --muted: #64748B;
+        --ink-2: #CBD5E1;
+        --muted: #94A3B8;
         --accent: #38BDF8;
-        --accent-soft: rgba(56, 189, 248, 0.12);
+        --accent-soft: rgba(56, 189, 248, 0.14);
         --pos: #2DD4BF;
         --warn: #FBBF24;
-        --auto-bar: #475569;
+        --auto-bar: #64748B;
         """
         if theme == "dark"
         else """
@@ -384,13 +451,13 @@ def render(data: dict[str, Any], narrative: dict[str, Any], theme: str, lang: st
         --surface: #FFFFFF;
         --border: #E2E8F0;
         --ink: #0F172A;
-        --ink-2: #475569;
-        --muted: #94A3B8;
+        --ink-2: #334155;
+        --muted: #475569;
         --accent: #0284C7;
         --accent-soft: #E0F2FE;
-        --pos: #0D9488;
-        --warn: #D97706;
-        --auto-bar: #CBD5E1;
+        --pos: #047857;
+        --warn: #B45309;
+        --auto-bar: #94A3B8;
         """
     )
 
@@ -504,11 +571,12 @@ def render(data: dict[str, Any], narrative: dict[str, Any], theme: str, lang: st
     font-variant-numeric: tabular-nums;
   }}
   .delta {{
-    display: inline-block;
-    margin-left: 6px;
+    display: block;
+    margin-left: 0;
+    margin-top: 3px;
     font-size: 11px;
     font-weight: 600;
-    vertical-align: middle;
+    line-height: 1.3;
   }}
   .delta-pos {{ color: var(--pos); }}
   .delta-neg {{ color: var(--warn); }}
@@ -591,6 +659,7 @@ def render(data: dict[str, Any], narrative: dict[str, Any], theme: str, lang: st
   }}
   .lev-bar {{
     display: inline-block;
+    min-width: 3px;
     height: 6px;
     max-width: 52px;
     border-radius: 3px;
@@ -654,6 +723,23 @@ def render(data: dict[str, Any], narrative: dict[str, Any], theme: str, lang: st
     background: var(--bg);
   }}
   .kw em {{ font-style: normal; color: var(--muted); font-family: var(--mono); font-size: 11px; }}
+  .bench-strip {{
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px 16px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--pos);
+    border-radius: 6px;
+    padding: 10px 14px;
+    margin-bottom: 18px;
+    font-size: 13px;
+  }}
+  .bench-left {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
+  .table-wrap {{ overflow-x: auto; }}
+  .tracks-svg {{ margin-bottom: 12px; display: block; }}
   footer {{
     margin-top: 26px;
     padding-top: 14px;
@@ -664,6 +750,11 @@ def render(data: dict[str, Any], narrative: dict[str, Any], theme: str, lang: st
     flex-wrap: wrap;
     justify-content: space-between;
     gap: 10px;
+  }}
+  @media print {{
+    body {{ background: #FFFFFF; color: #0F172A; }}
+    .wrap {{ max-width: 100%; padding: 12px; }}
+    .panel, .kpi, .bench-strip {{ break-inside: avoid; box-shadow: none; }}
   }}
 </style>
 </head>
@@ -681,12 +772,13 @@ def render(data: dict[str, Any], narrative: dict[str, Any], theme: str, lang: st
     {f'<div class="exec-note">{esc(exec_summary)}</div>' if exec_summary else ''}
   </header>
 
+  {bench_html}
   <section class="kpis">{kpi_html}</section>
 
   <section class="panel">
     <h2>
-      <span>{"每日新付费 Token 趋势" if is_zh else "Daily Verified Token Spend"}</span>
-      <span class="legend"><span><i class="dot" style="background:var(--accent)"></i>{"Verified New Tokens" if not is_zh else "已核验新付费 Token"}</span></span>
+      <span>{"每日人工交互新付费 Token 趋势" if is_zh else "Daily Verified Human Token Spend"}</span>
+      <span class="legend"><span><i class="dot" style="background:var(--accent)"></i>{"Verified Human Tokens" if not is_zh else "人工交互新付费 Token（已剥离定时任务）"}</span></span>
     </h2>
     {daily_svg}
   </section>
@@ -703,7 +795,8 @@ def render(data: dict[str, Any], narrative: dict[str, Any], theme: str, lang: st
   </section>
 
   <section class="panel">
-    <h2>{"模型与 Token 经济学" if is_zh else "Model & Token Economics"}</h2>
+    <h2>{"模型与 Token 经济学（人工交互）" if is_zh else "Model & Token Economics (Human Interactive)"}</h2>
+    <div class="table-wrap">
     <table>
       <thead>
         <tr>
@@ -718,14 +811,20 @@ def render(data: dict[str, Any], narrative: dict[str, Any], theme: str, lang: st
       </thead>
       <tbody>{model_rows_html}</tbody>
     </table>
+    </div>
     <p class="muted" style="font-size:12px;margin:10px 0 0">
-      {esc("注：仅纳入本地可核验的计费口径（Antigravity / Claude Code / Codex / OpenCode）；Cursor 与 Trae token 仅存云端，本工具不联网，故不混入上表。" if is_zh else "Note: Only locally verifiable token stores (Antigravity, Claude Code, Codex, OpenCode) are included; Cursor/Trae cloud-only metrics are excluded.")}
+      {esc(
+        (f"另已剥离定时 Sidecar/Automation 消耗 {fmt_tokens(ov.get('automation_spent_tokens'))}（不混入上表）。" if ov.get("automation_spent_tokens") else "")
+        + ("注：仅纳入本地可核验的计费口径（Antigravity / Claude Code / Codex / OpenCode）；Cursor 与 Trae token 仅存云端，本工具不联网，故不混入上表。" if is_zh else "Note: Only locally verifiable human token stores are included; scheduled automation and Cursor/Trae cloud-only metrics are isolated.")
+      )}
     </p>
   </section>
 
   <section class="panel">
     <h2>{"双轨分布与核心项目" if is_zh else "Tracks & Active Projects"}</h2>
+    {tracks_svg}
     {f'<div class="tracks-grid">{tracks_html}</div>' if tracks_html else ''}
+    <div class="table-wrap">
     <table>
       <thead>
         <tr>
@@ -741,6 +840,7 @@ def render(data: dict[str, Any], narrative: dict[str, Any], theme: str, lang: st
       </thead>
       <tbody>{proj_rows_html or '<tr><td colspan="8" class="muted">No project records.</td></tr>'}</tbody>
     </table>
+    </div>
   </section>
 
   {timeline_html}
@@ -771,6 +871,7 @@ def main() -> int:
     ap.add_argument("--output", required=True, help="Output HTML file path")
     ap.add_argument("--theme", choices=("light", "dark"), default="light")
     ap.add_argument("--lang", choices=("zh", "en"), default="zh")
+    ap.add_argument("--config", default=None, help="Optional config.json path for public privacy audit")
     args = ap.parse_args()
 
     data = json.loads(Path(args.data).read_text(encoding="utf-8", errors="replace"))
@@ -779,6 +880,23 @@ def main() -> int:
         narrative = json.loads(Path(args.narrative).read_text(encoding="utf-8", errors="replace"))
 
     html_str = render(data, narrative, args.theme, args.lang)
+    if (data.get("meta") or {}).get("mode") == "public":
+        cfg: dict[str, Any] = {}
+        cpath = Path(args.config).expanduser() if args.config else (Path.home() / ".config/ai-review/config.json")
+        if cpath.exists():
+            try:
+                cfg = json.loads(cpath.read_text(encoding="utf-8-sig"))
+            except Exception:
+                pass
+        violations = audit_public_text(html_str, cfg)
+        if violations:
+            sys.stderr.write(
+                f"PUBLIC PRIVACY GATE FAILED ({len(violations)} violation(s)): "
+                + json.dumps(violations, ensure_ascii=False)
+                + "\n"
+            )
+            return 2
+
     out_p = Path(args.output)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(html_str, encoding="utf-8")

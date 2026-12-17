@@ -9,19 +9,19 @@ The visual deliverable is a self-contained single-page HTML brief (`render_html.
 - Card / Panel surface: `#FFFFFF`
 - Hairline border: `#E2E8F0` (subtle accent rule `#CBD5E1`)
 - Primary ink: `#0F172A`
-- Secondary ink: `#475569`
-- Muted metadata ink: `#94A3B8`
+- Secondary ink: `#334155`
+- Muted metadata ink: `#526277` (WCAG AA ≥ 5.8:1 on `#F7FAFC`)
 - Primary accent (Glacier Blue): `#0284C7` (soft tint `#E0F2FE`)
 - Positive / leverage accent (Teal): `#0D9488` (soft tint `#CCFBF1`)
-- Health / caution accent (Amber): `#D97706` (soft tint `#FEF3C7`)
+- Health / caution accent (Amber): `#B45309` (soft tint `#FEF3C7`)
 
 ### Dark Mode (Optional `--theme dark` — Deep Slate Ink)
 - Canvas background: `#0B1120`
 - Card / Panel surface: `#111827`
 - Hairline border: `#1E293B`
 - Primary ink: `#F1F5F9`
-- Secondary ink: `#94A3B8`
-- Muted metadata ink: `#64748B`
+- Secondary ink: `#CBD5E1`
+- Muted metadata ink: `#94A3B8`
 - Primary accent: `#38BDF8`
 - Positive accent: `#2DD4BF`
 - Caution accent: `#FBBF24`

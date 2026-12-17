@@ -12,16 +12,19 @@
 2. **双模式切换：`internal`（默认）与 `public`**
    - **对内复盘 (`internal`)**：保留真实项目名，按自定义轨道拆分为 **工作工程轨** 与 **个人创造轨**，自动剥离定时 Sidecar/Automation 与人工交互会话，输出可落地的**协作体检与演进建议**。
    - **对外分享 (`public`)**：强制匿名化项目与私有仓库（`Project A/B/C`、`Private Repo X`），正则清洗密钥与 PII，支持自定义企业词黑名单拦截与 `--track personal` 过滤，不引用原始 prompt。
-3. **跨平台 6+1 引擎数据覆盖**
-   - **Gemini Antigravity**：解析 `.system_generated/logs/transcript.jsonl` 中的真实模型、input/cache/output token、工作区路径与定时任务分离，降级兼容 `*.metadata.json`，并盘点 plugins / sidecars / `~/.agents/skills`。
+3. **跨平台 7+1 引擎数据覆盖（详见 [docs/CLIENT_COLLECTION_CONTRACT.md](docs/CLIENT_COLLECTION_CONTRACT.md)）**
+   - **Gemini Antigravity**：严格过滤 `source=USER_EXPLICIT`，将单轮高频定时 Sidecar 与人工交互的 **会话和 Token 经济学彻底拆分**（绝不污染人工 Spent 与缓存杠杆），并盘点 plugins / sidecars / `~/.agents/skills`。
    - **Claude Code**：按 `(sessionId, message.id, requestId)` 精确去重解析 `projects/*/*.jsonl`，提取工具调用与 Session 架构（`/plan` 起手率、`/compact` 管理率等）。
-   - **Codex CLI**：只读查询 `state_5.sqlite` `threads` 表。
-   - **OpenCode**：只读查询 `opencode.db`（`session` + `part` `step-finish` 精确窗口 token）。
+   - **Codex CLI**：只读查询 `state_5.sqlite` 并增量合并 `~/.codex/sessions/**/*.jsonl` 新版 rollout（自动排除 subagent/automation）。
+   - **OpenCode**：只读查询 `opencode.db` 并过滤 `parent_id IS NOT NULL` 的子代理会话，杜绝双计。
+   - **WorkBuddy**：只读采集 `~/.workbuddy*/**/*.jsonl` 会话与工作节律。
    - **Cursor / Trae**：跨平台支持 Windows `%APPDATA%`、macOS 与 Linux，只读 `state.vscdb` 元数据，对云端 token 保持诚实声明（绝不联网）。
    - **Local Git & GitHub**：按本地邮箱聚合提交与代码行变动，可选通过 `gh` 获取 GitHub 贡献日历。
-4. **Glacier Editorial HTML 简报 + Snapshot `--diff`**
-   - `scripts/render_html.py` 生成零外部依赖的单页 HTML 简报（含内联 XML 校验 SVG 图表：每日 token 趋势、24 小时人工 vs 定时节律、Cache Leverage 对比），支持 `light` / `dark` 主题与无头浏览器导出 PNG。
-   - 支持 `--save-snapshot` 与 `--diff` 对比历史快照。
+4. **程序级隐私闸门 + 跨端健康诊断 + `ai-capability-bench` 联动**
+   - `scripts/privacy.py` 在 `--mode public` 裁剪私有插件/Sidecar 名称并强制执行确定性泄漏拦截（`render_html.py` 自动触发，也可独立 CLI 核查 `.md`/`.html`）。
+   - `scripts/health.py` 内置跨端高耗低产空转告警、缓存杠杆暴跌检测、夜间/单轨失衡提示，并可只读联动本机 `~/.config/ai-capability-bench/state.db` 展示最近一次能力基准状态（仅对内模式可见）。
+5. **Glacier Editorial HTML 简报 + Snapshot `--diff` + 单元测试**
+   - `scripts/render_html.py` 生成 WCAG AA 合规、带双轨比例 SVG 与打印样式的单页 HTML 简报（支持 `light` / `dark` 与 PNG 导出），全仓配套纯标准库 `unittest` 回归测试（`python -m unittest discover -s tests -v`）。
 
 ## 快速安装
 
